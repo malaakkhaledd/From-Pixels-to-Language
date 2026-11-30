@@ -3,8 +3,9 @@
 One CNN encoder backs three tasks: image classification, colorization and image captioning, all on
 CUB-200-2011 with captions (`Multimodal-Fatima/CUB_train`, `Multimodal-Fatima/CUB_test`).
 
-**Status: Milestone 1 (EDA, classification, encoder) is complete.** Colorization and captioning are
-**Milestone 2**; the CLI accepts `--task colorization|caption` but exits with a "Milestone 2" message.
+**Status: Milestone 1 (EDA, classification, encoder) is complete.** Milestone 2 is in progress:
+Task 2 colorization has a paired data loader, a ResNet-50 encoder-decoder, training, and inference;
+Task 3 captioning is not implemented yet.
 
 ### Milestone 1 results (CUB test split, 5,794 images)
 
@@ -150,6 +151,27 @@ one (for example `resnet18_tuned.pt`; restore them first with `fetch-checkpoints
 ```
 python -m src.cli predict --task classification --image path/to/bird.jpg --checkpoint outputs/checkpoints/resnet50_finetune.pt --topk 5 --gradcam-out outputs/figures/bird_cam.png
 ```
+
+### Milestone 2, Task 2: colorization
+
+Place the trained classification checkpoint at `outputs/checkpoints/resnet50_finetune.pt` (restore it with
+`fetch-checkpoints` or copy it from the team Drive folder). The paired loader creates grayscale inputs
+and original RGB targets from the existing CUB train/validation/test split. The ResNet-50 encoder is
+initialized from the classification checkpoint and frozen by default; the decoder learns to reconstruct
+RGB pixels. Validation MAE selects the best checkpoint, and MAE/PSNR are logged per epoch.
+
+```bash
+python -m src.cli train --task colorization --config configs/colorization.yaml --smoke
+python -m src.cli train --task colorization --config configs/colorization.yaml --resume
+python -m src.cli evaluate --task colorization --checkpoint outputs/checkpoints/colorization.pt
+python -m src.cli predict --task colorization --image path/to/bird.jpg \
+  --checkpoint outputs/checkpoints/colorization.pt --out outputs/figures/colorized_bird.png
+```
+
+The training run writes its best checkpoint and per-epoch resumable state under `outputs/checkpoints/`,
+and its history under `outputs/history/`. Evaluation reports test MAE/PSNR and saves a figure with
+grayscale inputs, predictions, and targets. On Colab, mount Drive and symlink those folders before
+training so results persist when the runtime ends.
 
 Comparison figures and the benchmark table, built from whatever result files exist in
 `outputs/history`, `outputs/eval`, `outputs/tuning` (plus `configs/benchmark.yaml`):

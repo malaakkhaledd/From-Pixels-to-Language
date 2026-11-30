@@ -1,0 +1,20 @@
+# Milestone 2, Task 2: grayscale-to-color reconstruction on CUB-200-2011.
+seed: 42
+checkpoint_dir: outputs/checkpoints
+history_dir: outputs/history
+encoder_checkpoint: outputs/checkpoints/resnet50_finetune.pt
+freeze_encoder: true
+data:
+  val_fraction: 0.2
+  image_size: 224
+  batch_size: 16
+  num_workers: 2  # set to 0 if DataLoader workers hang
+train:
+  epochs: 30
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+tracker:
+  name: wandb
+  project: pixels-to-language
+  group: m2-colorization
+  run_name: colorization

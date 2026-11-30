@@ -27,6 +27,7 @@ HISTORY_DIR = Path("outputs/history")
 EVAL_DIR = Path("outputs/eval")
 FIGURES_DIR = Path("outputs/figures")
 DEFAULT_CHECKPOINT = "outputs/checkpoints/resnet50_finetune.pt"  # the final model (report, Section 14)
+DEFAULT_COLORIZATION_CHECKPOINT = "outputs/checkpoints/colorization.pt"
 BENCHMARK_CONFIG = Path("configs/benchmark.yaml")
 
 
@@ -111,10 +112,23 @@ def cmd_eda(args) -> int:
 
 
 def cmd_train(args) -> int:
-    if _milestone2_guard(args):
+    if args.task == "caption":
+        print("Task 'caption' belongs to Milestone 2 and is not implemented yet.",
+              file=sys.stderr)
         return 2
     cfg = load_config(args.config)
     cfg["resume"] = args.resume
+    if args.task == "colorization":
+        if args.smoke:
+            cfg["data"].update(subset=32, batch_size=4, num_workers=0)
+            cfg["train"]["epochs"] = 1
+            cfg["tracker"] = {"name": "null", "run_name": "smoke_colorization"}
+            cfg["checkpoint_dir"] = "outputs/smoke"
+            cfg["history_dir"] = "outputs/smoke"
+        from src.training.colorization_trainer import train_colorization
+        result = train_colorization(cfg)
+        print(f"best_val_mae={result['best_val_mae']:.4f} checkpoint={result['checkpoint']}")
+        return 0
     if args.smoke:
         apply_smoke(cfg)
     result = run_train(cfg)
@@ -159,29 +173,36 @@ def cmd_tune(args) -> int:
 
 
 def cmd_predict(args) -> int:
-    if _milestone2_guard(args):
+    if args.task == "caption":
+        print("Task 'caption' belongs to Milestone 2 and is not implemented yet.",
+              file=sys.stderr)
         return 2
     try:
+        if args.task == "colorization":
+            return _predict_colorization(args)
         return _predict(args)
     except FileNotFoundError as e:  # missing image or checkpoint: a message, not a traceback
+        default_checkpoint = (DEFAULT_COLORIZATION_CHECKPOINT if args.task == "colorization"
+                              else DEFAULT_CHECKPOINT)
         print(f"error: {e.filename or e}. Check --image / --checkpoint "
-              f"(default checkpoint: {DEFAULT_CHECKPOINT}, the final model; train it first "
+              f"(default checkpoint: {default_checkpoint}; train it first "
               f"or pass --checkpoint).", file=sys.stderr)
         return 2
 
 
 def _predict(args) -> int:
     from src.evaluation.evaluate import predict_image
-    for name, prob in predict_image(args.image, args.checkpoint, topk=args.topk):
+    checkpoint = args.checkpoint or DEFAULT_CHECKPOINT
+    for name, prob in predict_image(args.image, checkpoint, topk=args.topk):
         print(f"{prob:.4f}  {name}")
     if args.gradcam_out:
         from PIL import Image
         from src.data.transforms import build_transforms
         from src.training.trainer import load_checkpoint
         from src.visualization.gradcam import GradCAM, denormalize, overlay
-        ckpt = torch.load(args.checkpoint, map_location="cpu")
+        ckpt = torch.load(checkpoint, map_location="cpu")
         size = ckpt["config"].get("data", {}).get("image_size", 224)
-        model = load_checkpoint(args.checkpoint)
+        model = load_checkpoint(checkpoint)
         with Image.open(args.image) as im:
             x = build_transforms(False, size)(im.convert("RGB")).unsqueeze(0)
         cam = GradCAM(model, model.encoder.gradcam_layer())
@@ -192,6 +213,37 @@ def _predict(args) -> int:
         Path(args.gradcam_out).parent.mkdir(parents=True, exist_ok=True)
         overlay(denormalize(x[0]), heat).save(args.gradcam_out)
         print(f"Grad-CAM overlay -> {args.gradcam_out}")
+    return 0
+
+
+def _predict_colorization(args) -> int:
+    from PIL import Image, ImageOps
+    from torchvision.transforms import InterpolationMode
+    from torchvision.transforms import functional as TF
+    from src.data.transforms import IMAGENET_MEAN, IMAGENET_STD
+    from src.models.colorizer import build_colorizer
+
+    checkpoint_path = args.checkpoint or DEFAULT_COLORIZATION_CHECKPOINT
+    state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    cfg = state.get("config", {})
+    image_size = cfg.get("data", {}).get("image_size", 224)
+    encoder_checkpoint = cfg.get("encoder_checkpoint", DEFAULT_CHECKPOINT)
+    model = build_colorizer(encoder_checkpoint, freeze_encoder=False)
+    model.load_state_dict(state["model_state"], strict=True)
+    model.eval()
+    with Image.open(args.image) as image:
+        rgb = image.convert("RGB")
+        rgb = TF.resize(rgb, round(image_size * 256 / 224),
+                        interpolation=InterpolationMode.BILINEAR)
+        rgb = TF.center_crop(rgb, [image_size, image_size])
+        gray = ImageOps.grayscale(rgb).convert("RGB")
+        source = TF.normalize(TF.to_tensor(gray), IMAGENET_MEAN, IMAGENET_STD).unsqueeze(0)
+    with torch.inference_mode():
+        prediction = model(source).squeeze(0).clamp(0, 1)
+    output = Path(args.out)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    TF.to_pil_image(prediction).save(output)
+    print(f"colorized image -> {output}")
     return 0
 
 
@@ -211,6 +263,11 @@ def _test_run(args):
 
 
 def cmd_evaluate(args) -> int:
+    if getattr(args, "task", "classification") == "colorization":
+        from src.evaluation.colorization import evaluate_colorization
+        metrics = evaluate_colorization(args.checkpoint, name=args.name)
+        print(f"test_mae={metrics['mae']:.4f} test_psnr={metrics['psnr']:.2f} dB")
+        return 0
     from src.evaluation.metrics import compute_metrics, confusion, most_confused_pairs
     _, _, names, res = _test_run(args)
     metrics = compute_metrics(res["y_true"], res["y_pred"], res["logits"], len(names))
@@ -354,11 +411,10 @@ def build_parser() -> argparse.ArgumentParser:
     for name in HANDLERS:
         p = sub.add_parser(name)
         p.add_argument("--config", default=DEFAULT_EDA_CONFIG if name == "eda" else None)
-        if name in ("train", "predict"):
+        if name in ("train", "predict", "evaluate"):
             p.add_argument("--task", choices=TASKS, default="classification")
         if name in ("predict", "evaluate", "gradcam"):
-            p.add_argument("--checkpoint", required=name != "predict",
-                           default=DEFAULT_CHECKPOINT if name == "predict" else None)
+            p.add_argument("--checkpoint", required=name != "predict")
         if name == "tune":
             p.set_defaults(config=DEFAULT_TUNE_CONFIG)
             p.add_argument("--method", choices=["grid", "random"], default="grid")
@@ -369,6 +425,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="skip finished runs and continue an interrupted one")
         if name == "predict":
             p.add_argument("--image", required=True)
+            p.add_argument("--out", default="outputs/figures/colorized.png")
             p.add_argument("--topk", type=int, default=5)
             p.add_argument("--gradcam-out")
         if name == "evaluate":
